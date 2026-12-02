@@ -1,0 +1,18 @@
+AI message at index 14 converted to no Gemini parts; using an empty text part.
+AI message at index 14 converted to no Gemini parts; using an empty text part.
+AI message at index 14 converted to no Gemini parts; using an empty text part.
+## Bonus B3 — Offline vs Live Comparison
+- Provider: `gemini` | Model: `gemini-3.5-flash-lite` | Temperature: `0.0`
+- Evaluated subset: `conv-01`, `conv-03` — 20 turns, 2 cross-session recall questions
+- Credentials redacted: Yes (loaded from environment only)
+
+| Agent (Mode)       |   Agent tokens (est) |   Prompt tokens (est) | Provider input tokens (API)   |   Cross-session recall |   Response quality |   Memory growth (bytes) | Wall time   |
+|--------------------|----------------------|-----------------------|-------------------------------|------------------------|--------------------|-------------------------|-------------|
+| Baseline (Offline) |                  481 |                  2263 | N/A (offline)                 |                      0 |               1    |                       0 | 0.04s       |
+| Advanced (Offline) |                  459 |                  3989 | N/A (offline)                 |                      1 |               5    |                     457 | 0.09s       |
+| Baseline (Live)    |                 1815 |                  6135 | 7962                          |                      0 |               0.85 |                       0 | 48.00s      |
+| Advanced (Live)    |                 3546 |                 11108 | 28153                         |                      1 |               5    |                     777 | 85.98s      |
+
+### Sample Cross-Session Post-Correction Responses
+- Advanced (Offline): - Tên: DũngCT. - Nơi ở hiện tại: Huế. - Nghề nghiệp hiện tại: backend engineer.
+- Advanced (Live): Chào DũngCT, bạn hiện đang ở Huế và làm backend engineer cho startup AI.

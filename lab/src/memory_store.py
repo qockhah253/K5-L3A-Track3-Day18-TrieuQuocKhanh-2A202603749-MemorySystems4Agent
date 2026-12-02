@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
+import math
 from pathlib import Path
 import re
 
@@ -79,6 +81,55 @@ _NON_RESIDENCE_NOUNS = {
 
 _FIELD_LINE_RE = re.compile(r"^- \*\*([a-z_]+)\*\*\s*(?:\([^)]*\))?:\s*(.+)$")
 
+_LOW_CONFIDENCE_RE = re.compile(
+    r"\b(?:có lẽ|hình như|chưa chắc|không chắc|biết đâu|nghe nói|"
+    r"tạm thời nghĩ|đang phân vân|đoán là|chắc tầm)\b",
+    re.IGNORECASE,
+)
+_SPECULATIVE_CONFIDENCE_RE = re.compile(
+    r"\b(?:đang tính chuyện|đang cân nhắc chuyển|dự định sắp tới|có ý định|sắp tới có thể)\b",
+    re.IGNORECASE,
+)
+_HIGH_CONFIDENCE_RE = re.compile(
+    r"\b(?:đính chính|chắc chắn|hiện tại|nhắc lại lần cuối|yêu thích là|"
+    r"tên là|tên của mình là|tên mình là|vẫn là|chuyển sang)\b",
+    re.IGNORECASE,
+)
+
+
+def score_clause_confidence(clause: str, sentence: str = "") -> float:
+    """Estimate epistemic confidence in [0.0, 1.0] for a candidate fact clause (Bonus B1)."""
+
+    combined = f"{sentence} {clause}".casefold()
+    if _LOW_CONFIDENCE_RE.search(combined):
+        return 0.45
+    if _SPECULATIVE_CONFIDENCE_RE.search(combined):
+        return 0.55
+    if _HIGH_CONFIDENCE_RE.search(clause.casefold()):
+        return 0.95
+    return 0.85
+
+
+def retention_score(
+    confidence: float,
+    elapsed_turns: float,
+    reinforcements: int = 0,
+    accesses: int = 0,
+    half_life_turns: float = 30.0,
+    frequency_weight: float = 0.6,
+) -> float:
+    """Compute controlled Ebbinghaus-style retention score in [0.0, 1.0] (Bonus B2).
+
+    retention = confidence * 2^(-max(0, elapsed_turns) / (half_life_turns * (1 + alpha * (r + 0.5 * a))))
+    """
+
+    if half_life_turns <= 0:
+        return 0.0
+    dt = max(0.0, float(elapsed_turns))
+    effective_freq = max(0.0, float(reinforcements) + 0.5 * float(accesses))
+    effective_half_life = float(half_life_turns) * (1.0 + float(frequency_weight) * effective_freq)
+    return round(float(confidence) * math.pow(2.0, -dt / effective_half_life), 4)
+
 
 def estimate_tokens(text: str) -> int:
     """Deterministic offline token estimator (~4 characters per token)."""
@@ -91,9 +142,30 @@ def estimate_tokens(text: str) -> int:
 
 @dataclass
 class UserProfileStore:
-    """Persistent storage for per-user `User.md` files."""
+    """Persistent storage for per-user `User.md` files, with optional B2 decay metadata."""
 
     root_dir: Path
+    decay_ttl_turns: float | None = None
+    decay_min_retention: float = 0.35
+    decay_frequency_weight: float = 0.6
+    protect_core_identity: bool = True
+
+    def _meta_path_for(self, user_id: str) -> Path:
+        return self.path_for(user_id).parent / "profile_meta.json"
+
+    def read_metadata(self, user_id: str) -> dict[str, object]:
+        meta_path = self._meta_path_for(user_id)
+        if not meta_path.exists():
+            return {"turn": 0, "fields": {}}
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {"turn": 0, "fields": {}}
+
+    def _write_metadata(self, user_id: str, meta: dict[str, object]) -> None:
+        meta_path = self._meta_path_for(user_id)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_bytes(json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
 
     def path_for(self, user_id: str) -> Path:
         if not isinstance(user_id, str):
@@ -172,18 +244,70 @@ class UserProfileStore:
             facts.update(extract_profile_updates("\n".join(extra_lines)))
         return facts, extra_lines
 
-    def upsert_facts(self, user_id: str, updates: dict[str, str]) -> None:
-        """Apply extracted fact updates onto `User.md`, editing existing fields or writing new ones."""
+    def upsert_facts(
+        self,
+        user_id: str,
+        updates: dict[str, str],
+        confidences: dict[str, float] | None = None,
+        turn: int | None = None,
+    ) -> None:
+        """Apply extracted fact updates onto `User.md`, tracking confidence and reinforcement metadata."""
 
         if not updates:
             return
         facts, extra_lines = self.read_facts(user_id)
+        meta = self.read_metadata(user_id)
+        current_turn = int(turn) if turn is not None else int(meta.get("turn", 0)) + 1
+        meta["turn"] = max(int(meta.get("turn", 0)), current_turn)
+        field_meta: dict[str, dict[str, object]] = meta.setdefault("fields", {})  # type: ignore[assignment]
         changed = False
 
         for key, new_val in updates.items():
             clean_val = normalize_text(new_val)
             if not clean_val:
                 continue
+            conf = float((confidences or {}).get(key, 0.85))
+            prev_entry = field_meta.get(key, {})
+
+            if key in _MERGEABLE_FIELDS:
+                items_meta: dict[str, dict[str, object]] = dict(prev_entry.get("items", {}))  # type: ignore[arg-type]
+                for chunk in re.split(r"\s*(?:,|;|\bvà\b)\s*", clean_val):
+                    item_txt = normalize_text(chunk).strip(" .")
+                    if not item_txt:
+                        continue
+                    item_key = item_txt.casefold()
+                    if item_key in items_meta:
+                        old_item = dict(items_meta[item_key])
+                        old_item["reinforcements"] = int(old_item.get("reinforcements", 0)) + 1
+                        old_item["updated_turn"] = current_turn
+                        old_item["confidence"] = max(float(old_item.get("confidence", conf)), conf)
+                        items_meta[item_key] = old_item
+                    else:
+                        items_meta[item_key] = {
+                            "text": item_txt,
+                            "confidence": conf,
+                            "updated_turn": current_turn,
+                            "reinforcements": 0,
+                            "accesses": 0,
+                        }
+                field_meta[key] = {
+                    "value": _merge_phrases(facts[key], clean_val) if key in facts else clean_val,
+                    "confidence": conf,
+                    "updated_turn": current_turn,
+                    "reinforcements": int(prev_entry.get("reinforcements", 0)) + (1 if key in facts else 0),
+                    "accesses": int(prev_entry.get("accesses", 0)),
+                    "items": items_meta,
+                }
+            else:
+                same_val = key in facts and facts[key].casefold() == clean_val.casefold()
+                field_meta[key] = {
+                    "value": clean_val,
+                    "confidence": max(float(prev_entry.get("confidence", conf)), conf) if same_val else conf,
+                    "updated_turn": current_turn,
+                    "reinforcements": (int(prev_entry.get("reinforcements", 0)) + 1) if same_val else 0,
+                    "accesses": int(prev_entry.get("accesses", 0)) if same_val else 0,
+                }
+
             if key in _MERGEABLE_FIELDS and key in facts:
                 merged = _merge_phrases(facts[key], clean_val)
                 if merged != facts[key]:
@@ -208,17 +332,135 @@ class UserProfileStore:
                 changed = True
 
         if changed or not self.path_for(user_id).exists():
-            lines = ["# User Profile", ""]
-            ordered_keys = list(PROFILE_FIELDS.keys()) + [
-                k for k in facts if k not in PROFILE_FIELDS
-            ]
-            for k in ordered_keys:
-                if k in facts and facts[k]:
-                    lines.append(_format_field_line(k, facts[k]))
-            if extra_lines:
-                lines.append("")
-                lines.extend(extra_lines)
-            self.write_text(user_id, "\n".join(lines) + "\n")
+            self._rewrite_profile_markdown(user_id, facts, extra_lines)
+        self._write_metadata(user_id, meta)
+
+    def _rewrite_profile_markdown(
+        self,
+        user_id: str,
+        facts: dict[str, str],
+        extra_lines: list[str],
+    ) -> None:
+        if not facts and not extra_lines:
+            self.write_text(user_id, "")
+            return
+        lines = ["# User Profile", ""]
+        ordered_keys = list(PROFILE_FIELDS.keys()) + [k for k in facts if k not in PROFILE_FIELDS]
+        for k in ordered_keys:
+            if k in facts and facts[k]:
+                lines.append(_format_field_line(k, facts[k]))
+        if extra_lines:
+            lines.append("")
+            lines.extend(extra_lines)
+        self.write_text(user_id, "\n".join(lines) + "\n")
+
+    def record_access(self, user_id: str, keys: list[str], turn: int | None = None) -> None:
+        """Increment recall access frequency for retrieved facts (Bonus B2)."""
+
+        if not keys or not self._meta_path_for(user_id).exists():
+            return
+        meta = self.read_metadata(user_id)
+        if turn is not None:
+            meta["turn"] = max(int(meta.get("turn", 0)), int(turn))
+        field_meta: dict[str, dict[str, object]] = meta.get("fields", {})  # type: ignore[assignment]
+        updated = False
+        for key in keys:
+            if key in field_meta:
+                entry = dict(field_meta[key])
+                entry["accesses"] = int(entry.get("accesses", 0)) + 1
+                if "items" in entry and isinstance(entry["items"], dict):
+                    for ik, iv in list(entry["items"].items()):
+                        iv_copy = dict(iv)
+                        iv_copy["accesses"] = int(iv_copy.get("accesses", 0)) + 1
+                        entry["items"][ik] = iv_copy
+                field_meta[key] = entry
+                updated = True
+        if updated:
+            self._write_metadata(user_id, meta)
+
+    def apply_decay(
+        self,
+        user_id: str,
+        current_turn: int | None = None,
+        half_life_turns: float | None = None,
+        min_retention: float | None = None,
+    ) -> list[str]:
+        """Prune unreinforced stale facts whose retention drops below threshold (Bonus B2)."""
+
+        ttl = half_life_turns if half_life_turns is not None else self.decay_ttl_turns
+        if ttl is None:
+            return []
+        threshold = min_retention if min_retention is not None else self.decay_min_retention
+        facts, extra_lines = self.read_facts(user_id)
+        if not facts:
+            return []
+
+        meta = self.read_metadata(user_id)
+        now_turn = int(current_turn) if current_turn is not None else int(meta.get("turn", 0))
+        meta["turn"] = max(int(meta.get("turn", 0)), now_turn)
+        field_meta: dict[str, dict[str, object]] = meta.get("fields", {})  # type: ignore[assignment]
+
+        pruned: list[str] = []
+        changed = False
+
+        for key in list(facts.keys()):
+            if self.protect_core_identity and key == "name":
+                continue
+            entry = field_meta.get(key)
+            if not entry:
+                continue
+
+            if key in _MERGEABLE_FIELDS and isinstance(entry.get("items"), dict):
+                items_dict: dict[str, dict[str, object]] = entry["items"]  # type: ignore[assignment]
+                surviving_texts: list[str] = []
+                for ik in list(items_dict.keys()):
+                    item_info = items_dict[ik]
+                    elapsed = now_turn - int(item_info.get("updated_turn", 0))
+                    score = retention_score(
+                        confidence=float(item_info.get("confidence", 0.85)),
+                        elapsed_turns=elapsed,
+                        reinforcements=int(item_info.get("reinforcements", 0)),
+                        accesses=int(item_info.get("accesses", int(entry.get("accesses", 0)))),
+                        half_life_turns=float(ttl),
+                        frequency_weight=self.decay_frequency_weight,
+                    )
+                    if score < threshold:
+                        pruned.append(f"{key}:{item_info.get('text', ik)}")
+                        del items_dict[ik]
+                        changed = True
+                    else:
+                        surviving_texts.append(str(item_info.get("text", ik)))
+                if surviving_texts:
+                    new_merged = ", ".join(surviving_texts)
+                    if new_merged != facts[key]:
+                        facts[key] = new_merged
+                        entry["value"] = new_merged
+                        changed = True
+                else:
+                    del facts[key]
+                    field_meta.pop(key, None)
+                    changed = True
+                continue
+
+            elapsed = now_turn - int(entry.get("updated_turn", 0))
+            score = retention_score(
+                confidence=float(entry.get("confidence", 0.85)),
+                elapsed_turns=elapsed,
+                reinforcements=int(entry.get("reinforcements", 0)),
+                accesses=int(entry.get("accesses", 0)),
+                half_life_turns=float(ttl),
+                frequency_weight=self.decay_frequency_weight,
+            )
+            if score < threshold:
+                pruned.append(key)
+                del facts[key]
+                field_meta.pop(key, None)
+                changed = True
+
+        if changed:
+            self._rewrite_profile_markdown(user_id, facts, extra_lines)
+        self._write_metadata(user_id, meta)
+        return pruned
 
 
 def _format_field_line(key: str, value: str) -> str:
@@ -518,92 +760,106 @@ def _extract_interests_from_clause(clause: str) -> str | None:
     return None
 
 
-def extract_profile_updates(message: str) -> dict[str, str]:
-    """Convert raw user text into stable profile facts, handling corrections and ignoring noise."""
+def extract_profile_updates_with_confidence(message: str) -> dict[str, tuple[str, float]]:
+    """Extract candidate profile facts together with their confidence scores in [0.0, 1.0] (Bonus B1)."""
 
-    updates: dict[str, str] = {}
+    scored_updates: dict[str, tuple[str, float]] = {}
     if not message or not message.strip():
-        return updates
+        return scored_updates
+
+    def _put(field_key: str, val: str, conf: float) -> None:
+        if field_key in _MERGEABLE_FIELDS and field_key in scored_updates:
+            prev_val, prev_conf = scored_updates[field_key]
+            scored_updates[field_key] = (_merge_phrases(prev_val, val), max(prev_conf, conf))
+        elif field_key in scored_updates:
+            _, prev_conf = scored_updates[field_key]
+            # Higher or equal confidence (or normal sequential correction >= 0.7) updates the slot
+            if conf >= prev_conf or conf >= 0.7:
+                scored_updates[field_key] = (val, conf)
+        else:
+            scored_updates[field_key] = (val, conf)
 
     for sentence in split_sentences(message):
         if _is_question_sentence(sentence):
             continue
 
         sent_low = sentence.casefold()
-        # Skip conditional warnings about old examples / negative instructions
         if sent_low.startswith("nếu ") and re.search(r"\b(?:đừng|không phải|ví dụ cũ|thông tin cũ|nghề cũ)\b", sent_low):
             continue
-        # If the sentence retroactively declares the statement a joke (e.g. "..., nhưng đó chỉ là câu đùa.")
         if _RETROACTIVE_JOKE_RE.search(sent_low):
             continue
 
         clauses = [normalize_text(c) for c in _CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
-        pending_style_items: list[str] = []
-        pending_interest_items: list[str] = []
+        pending_style_items: list[tuple[str, float]] = []
+        pending_interest_items: list[tuple[str, float]] = []
 
-        # Style and interest lists often contain commas inside a positive sentence;
-        # extract them on the non-negated portion of the sentence first.
         if not _NEGATED_OR_RETRACTED_RE.search(sent_low) and not _JOKE_CLAUSE_RE.search(sent_low):
+            sent_conf = score_clause_confidence(sentence, sentence)
             style_val = _extract_style_from_clause(sentence)
             if style_val:
-                pending_style_items.append(style_val)
+                pending_style_items.append((style_val, sent_conf))
             interest_val = _extract_interests_from_clause(sentence)
             if interest_val:
-                pending_interest_items.append(interest_val)
+                pending_interest_items.append((interest_val, sent_conf))
 
         for clause in clauses:
             c_low = clause.casefold()
             if _JOKE_CLAUSE_RE.search(c_low) or _NEGATED_OR_RETRACTED_RE.search(c_low):
                 continue
 
+            c_conf = score_clause_confidence(clause, sentence)
+
             name_val = _extract_name_from_clause(clause)
             if name_val:
-                updates["name"] = name_val
+                _put("name", name_val, c_conf)
 
             loc_val = _extract_location_from_clause(clause)
             if loc_val:
-                updates["location"] = loc_val
+                _put("location", loc_val, c_conf)
 
             prof_val = _extract_profession_from_clause(clause)
             if prof_val:
-                updates["profession"] = prof_val
+                _put("profession", prof_val, c_conf)
 
             drink_val = _extract_drink_from_clause(clause)
             if drink_val:
-                updates["favorite_drink"] = drink_val
+                _put("favorite_drink", drink_val, c_conf)
 
             food_val = _extract_food_from_clause(clause)
             if food_val:
-                updates["favorite_food"] = food_val
+                _put("favorite_food", food_val, c_conf)
 
             pet_val = _extract_pet_from_clause(clause)
             if pet_val:
-                updates["pet"] = pet_val
+                _put("pet", pet_val, c_conf)
 
             if not pending_style_items:
                 style_c = _extract_style_from_clause(clause)
                 if style_c:
-                    pending_style_items.append(style_c)
+                    pending_style_items.append((style_c, c_conf))
 
             if not pending_interest_items:
                 int_c = _extract_interests_from_clause(clause)
                 if int_c:
-                    pending_interest_items.append(int_c)
+                    pending_interest_items.append((int_c, c_conf))
 
-        for st_item in pending_style_items:
-            updates["response_style"] = (
-                _merge_phrases(updates["response_style"], st_item)
-                if "response_style" in updates
-                else st_item
-            )
-        for in_item in pending_interest_items:
-            updates["interests"] = (
-                _merge_phrases(updates["interests"], in_item)
-                if "interests" in updates
-                else in_item
-            )
+        for st_item, st_conf in pending_style_items:
+            _put("response_style", st_item, st_conf)
+        for in_item, in_conf in pending_interest_items:
+            _put("interests", in_item, in_conf)
 
-    return updates
+    return scored_updates
+
+
+def extract_profile_updates(message: str, min_confidence: float = 0.0) -> dict[str, str]:
+    """Convert raw user text into stable profile facts, optionally filtered by `min_confidence`."""
+
+    scored = extract_profile_updates_with_confidence(message)
+    return {
+        key: val
+        for key, (val, conf) in scored.items()
+        if conf >= float(min_confidence)
+    }
 
 
 def accumulate_facts_from_messages(messages: list[dict[str, str]]) -> dict[str, str]:

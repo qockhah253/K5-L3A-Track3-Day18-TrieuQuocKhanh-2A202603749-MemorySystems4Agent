@@ -1,0 +1,15 @@
+## Bonus B1 — Confidence Threshold Ablation
+
+| Configuration                        |   Confidence threshold |   Cross-session recall |   Response quality |   False tentative overwrites |   Memory growth (bytes) |
+|--------------------------------------|------------------------|------------------------|--------------------|------------------------------|-------------------------|
+| Threshold 0.30 (Permissive / Before) |                    0.3 |                   0.75 |               4.25 |                            1 |                     214 |
+| Threshold 0.70 (Balanced / Default)  |                    0.7 |                   1    |               5    |                            0 |                     209 |
+| Threshold 0.90 (Strict)              |                    0.9 |                   0.75 |               4.25 |                            0 |                     159 |
+
+## Bonus B2 — Controlled Memory Decay on Standard Suite (101 turns)
+
+| Decay Policy                      |   Half-life (turns) |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Prompt tokens processed |
+|-----------------------------------|---------------------|------------------------|--------------------|-------------------------|---------------------------|
+| No Decay (TTL = None)             |                 inf |                   1    |               5    |                     673 |                     26709 |
+| Controlled Decay (TTL = 35 turns) |                  35 |                   0.96 |               4.93 |                     508 |                     25602 |
+| Aggressive Decay (TTL = 8 turns)  |                   8 |                   0.75 |               4.15 |                      43 |                     18260 |
