@@ -41,12 +41,14 @@ Hệ thống trong `AdvancedAgent` (`lab/src/agent_advanced.py`) tách bạch r�
    - Ở mỗi lượt trả lời, `AdvancedAgent._offline_response()` và `_estimate_prompt_context_tokens()` luôn đọc trực tiếp từ `self.profile_store` thay vì giữ cache trên RAM, đảm bảo khi hủy và tạo lại instance mới (`AdvancedAgent(config, force_offline=True)`) agent vẫn truy xuất đầy đủ thông tin đã học.
 3. **Compact memory (`summary`):**
    - Được quản lý bởi `CompactMemoryManager` và `summarize_messages()` (`lab/src/memory_store.py`). Khi tổng token của `summary + messages` trong một thread vượt `threshold_tokens` **và** số lượng tin nhắn lớn hơn `keep_messages`, các tin nhắn cũ (`messages[:-keep_messages]`) được nén vào `summary`, chỉ giữ nguyên văn `messages[-keep_messages:]` và tăng bộ đếm `compactions` thêm `1`.
-   - `summarize_messages()` cấu trúc bản tóm tắt thành hai phần: `Thông tin chính:` (kế thừa và cập nhật mọi fact ổn định từ `summary` cũ sang lần nén mới, không bị trôi mất sau hàng chục lần nén liên tiếp) và `Lược sử:` (giữ tối đa `max_items=6` đoạn tóm tắt ngắn $\le 96$ ký tự của các lượt nội dung thực chất, loại bỏ các câu xác nhận ngắn của assistant).
+   - `summarize_messages()` cấu trúc bản tóm tắt thành hai phần: `Thông tin chính:` (kế thừa và cập nhật mọi fact ổn định từ `summary` cũ sang lần nén mới, không bị trôi mất sau hàng chục lần nén liên tiếp) và `Lược sử:` (giữ tối đa `max_items=6` đoạn tóm tắt ngắn `<= 96` ký tự của các lượt nội dung thực chất, loại bỏ các câu xác nhận ngắn của assistant).
 
 ### 2. Bộ ước lượng token dùng chung (`estimate_tokens`)
-Hàm `estimate_tokens(text)` trong `lab/src/memory_store.py` loại bỏ khoảng trắng đầu/cuối, trả về `0` nếu chuỗi rỗng, và tính số nguyên dương theo quy tắc xấp xỉ 4 ký tự / token:
+Hàm `estimate_tokens(text)` (ký hiệu $T(s)$ với $s = \mathrm{strip}(\text{text})$) trong `lab/src/memory_store.py` loại bỏ khoảng trắng đầu/cuối, trả về `0` nếu chuỗi rỗng, và tính số nguyên dương theo quy tắc xấp xỉ 4 ký tự / token:
 
-$$\text{estimate\_tokens}(s) = \begin{cases} 0 & \text{nếu } \text{strip}(s) = \emptyset \\ \max\!\left(1, \left\lfloor \dfrac{|\text{strip}(s)| + 3}{4} \right\rfloor\right) & \text{ngược lại} \end{cases}$$
+$$
+T(s) = \max\!\left(1,\; \left\lfloor \frac{|s| + 3}{4} \right\rfloor\right) \quad \text{khi } |s| > 0, \qquad T(\emptyset) = 0
+$$
 
 Cùng một hàm `estimate_tokens` này được dùng thống nhất cho bộ đếm của `BaselineAgent`, `AdvancedAgent`, điều kiện kích hoạt `CompactMemoryManager` và hàm chấm `heuristic_quality`.
 
@@ -86,19 +88,21 @@ Kết quả dưới đây trích xuất trực tiếp từ file log chạy thậ
 
 ### 2. Định nghĩa chỉ số, phạm vi đo và tính lặp lại
 - **Cross-session recall (`recall_points`):** Chuẩn hóa cả câu trả lời và từng phần tử trong `expected_contains` bằng `unicodedata.normalize("NFC", text).casefold()`. Nếu `expected` rỗng trả `0.0`; khớp toàn bộ trả `1.0`; khớp một phần trả `0.5`; không khớp trả `0.0`. Điểm bảng là trung bình cộng trên toàn bộ câu recall của suite (`14` câu cho Standard, `3` câu cho Stress).
-- **Công thức `Response quality` (`heuristic_quality` $\in [0, 5]$):**
-  Với câu trả lời rỗng trả `0.0`. Ngược lại, điểm tổng là tổng 3 thành phần (giới hạn trong $[0.0, 5.0]$):
+- **Công thức `Response quality` (`heuristic_quality` trong đoạn `[0, 5]`):**
+  Với câu trả lời rỗng trả `0.0`. Ngược lại, điểm tổng là tổng 3 thành phần (giới hạn trong `[0.0, 5.0]`):
 
-  $$Q = \min\!\big(5.0,\; Q_{\text{fact}} + Q_{\text{info}} + Q_{\text{form}}\big)$$
+  $$
+  Q = \min\!\left(5.0,\; Q_{\mathrm{fact}} + Q_{\mathrm{info}} + Q_{\mathrm{form}}\right)
+  $$
 
   Trong đó:
-  - $Q_{\text{fact}} \in [0, 3.0]$: $3.0 \times \dfrac{\text{số chuỗi kỳ vọng xuất hiện}}{|\text{expected}|}$ (hoặc $1.5$ nếu `expected` rỗng).
-  - $Q_{\text{info}} \in [0, 1.0]$: bằng $0.0$ nếu câu trả lời từ chối/không nhớ (*"chưa có thông tin"*, *"không biết"*, *"không nhớ"*); bằng $1.0$ nếu độ dài $\ge 12$ ký tự (ngược lại $0.5$).
-  - $Q_{\text{form}} \in [0, 1.0]$: gồm $+0.5$ nếu độ dài nằm trong khoảng súc tích $3 \le \text{estimate\_tokens}(\text{answer}) \le 80$ (ngược lại $+0.2$) và $+0.5$ nếu câu có cấu trúc/dấu câu rõ ràng (`.`, `!`, bullet `- ` hoặc nhãn `: `, ngược lại $+0.2$).
+  - $Q_{\mathrm{fact}} \in [0, 3.0]$: bằng $3.0 \times \dfrac{m}{k}$ với $m$ là số chuỗi kỳ vọng xuất hiện trên tổng số $k$ chuỗi của `expected` (hoặc `1.5` nếu `expected` rỗng).
+  - $Q_{\mathrm{info}} \in [0, 1.0]$: bằng `0.0` nếu câu trả lời từ chối/không nhớ (*"chưa có thông tin"*, *"không biết"*, *"không nhớ"*); bằng `1.0` nếu độ dài `>= 12` ký tự (ngược lại `0.5`).
+  - $Q_{\mathrm{form}} \in [0, 1.0]$: gồm `+0.5` nếu độ dài nằm trong khoảng súc tích `3 <= estimate_tokens(answer) <= 80` (ngược lại `+0.2`) và `+0.5` nếu câu có cấu trúc/dấu câu rõ ràng (`.`, `!`, bullet `- ` hoặc nhãn `: `, ngược lại `+0.2`).
   - *Giới hạn của công thức:* Đây thuần túy là heuristic định lượng độ phủ từ khóa và hình thức câu cho chế độ offline, không đánh giá được tính trôi chảy ngữ nghĩa sâu hay phát hiện mâu thuẫn logic tinh vi như một LLM Judge thực thụ.
 - **Phạm vi cộng token và compaction:**
   - Mỗi conversation chạy trên một training thread riêng, ngay sau đó từng câu hỏi trong `recall_questions` được hỏi trên **một fresh thread mới hoàn toàn** (tổng cộng `10 + 14 = 24` threads ở Standard và `1 + 3 = 4` threads ở Stress).
-  - `Agent tokens only`: Tổng $\text{estimate\_tokens}(\text{user}) + \text{estimate\_tokens}(\text{assistant})$ tính đúng 1 lần cho mọi lượt ở tất cả training và recall threads.
+  - `Agent tokens only`: Tổng `estimate_tokens(user) + estimate_tokens(assistant)` tính đúng 1 lần cho mọi lượt ở tất cả training và recall threads.
   - `Prompt tokens processed`: Tổng ngữ cảnh thực tế nạp vào mỗi lượt ở mọi thread (Baseline: toàn bộ lịch sử thread tính đến lượt đó; Advanced: `User.md` + `summary` + `recent messages` đã chứa lượt user hiện tại đúng 1 lần).
   - `Compactions` và `Memory growth (bytes)`: Tổng số lần nén của tất cả training + recall threads và chênh lệch kích thước file `User.md` sau trừ trước của mọi user trong suite.
 - **Cô lập state sạch và đối chiếu hai lần chạy:** Mỗi suite khởi tạo `tempfile.TemporaryDirectory` riêng kèm `dataclasses.replace(base_config, state_dir=Path(tmp_dir))`. Chạy `python lab/src/benchmark.py` hai lần liên tiếp cho kết quả trùng khớp tuyệt đối trên cả 6 cột ở cả hai bảng (và được kiểm tra tự động trong `test_benchmark_reproducibility_with_clean_state`).
@@ -122,7 +126,7 @@ Kết quả dưới đây trích xuất trực tiếp từ file log chạy thậ
 Trong [`lab/tests/student/test_agents.py`](../../lab/tests/student/test_agents.py), tôi đã triển khai đầy đủ 4 hàm kiểm thử cốt lõi cùng 2 bài kiểm thử mở rộng ngoài dataset (tất cả sử dụng `tmp_path` độc lập và `force_offline=True`):
 1. `test_user_markdown_read_write_edit`: Kiểm chứng vòng đời tạo mới, đọc lại qua instance `UserProfileStore` mới, `edit_text` chỉ thay đúng lần xuất hiện đầu tiên, trả `False` khi chuỗi không tồn tại, khớp kích thước byte UTF-8, cô lập giữa hai user và chặn đường dẫn `../escape_outside` bằng `ValueError`.
 2. `test_compact_trigger`: Hạ ngưỡng `compact_threshold_tokens = 90`, `keep_messages = 2`, đẩy chuỗi tin nhắn dài và xác nhận `compactions >= 2`, 2 message cuối được giữ nguyên văn đúng thứ tự, `summary` bảo toàn tên/nơi ở từ lượt đầu tiên và không ảnh hưởng sang `thread_beta`.
-3. `test_cross_session_recall`: Dùng nhân vật mới hoàn toàn ngoài dataset (*Hoàng Minh Đức, Quy Nhơn, data scientist, trà ô long*), kiểm증 cả hai agent đều nhớ trong `session_1`, nhưng khi tạo instance mới và hỏi ở `session_2` thì chỉ `AdvancedAgent` nhớ đầy đủ 4 thuộc tính còn `BaselineAgent` quên hoàn toàn (`memory_file_size == 0`).
+3. `test_cross_session_recall`: Dùng nhân vật mới hoàn toàn ngoài dataset (*Hoàng Minh Đức, Quy Nhơn, data scientist, trà ô long*), kiểm chứng cả hai agent đều nhớ trong `session_1`, nhưng khi tạo instance mới và hỏi ở `session_2` thì chỉ `AdvancedAgent` nhớ đầy đủ 4 thuộc tính còn `BaselineAgent` quên hoàn toàn (`memory_file_size == 0`).
 4. `test_compact_reduces_prompt_load_on_long_thread`: Chạy 30 lượt báo cáo vận hành dài cho cả hai agent, kiểm chứng `AdvancedAgent` nén $\ge 10$ lần và giảm hơn 50% `prompt_token_usage` so với `BaselineAgent`.
 5. `test_out_of_dataset_corrections_noise_and_shared_thread_names` *(ngoài dataset)*: Kiểm tra đính chính đảo vế (*"Giờ em chuyển sang sống ở Đà Lạt chứ không còn ở Cần Thơ nữa"*), lọc nhiễu đi công tác (*Seoul*) và câu đùa (*bác sĩ*), đồng thời cho hai user khác nhau dùng chung cùng một `thread_id = "shared_thread"` để chứng minh không rò rỉ dữ liệu.
 6. `test_benchmark_reproducibility_with_clean_state` *(ngoài dataset)*: Xác nhận hai lần chạy `run_agent_benchmark` trên hai thư mục tạm riêng trả về `BenchmarkRow` bằng nhau tuyệt đối.
