@@ -4,7 +4,7 @@
 
 - **Họ và tên:** Triệu Quốc Khánh
 - **MSSV:** `2A202603749`
-- **Link repo và commit code đã chạy:** `https://github.com/qockhah253/K5-L3A-Track3-Day18-TrieuQuocKhanh-2A202603749-MemorySystems4Agent` — commit code & log đã kiểm chứng: `995941a` (nhánh `main`)
+- **Link repo và commit code đã chạy:** `https://github.com/qockhah253/K5-L3A-Track3-Day18-TrieuQuocKhanh-2A202603749-MemorySystems4Agent` — commit code & log đã kiểm chứng: `cd324f1` (nhánh `main`)
 - **Môi trường thực tế:**
   - Hệ điều hành: Windows 10/11 (`win32`, PowerShell 5.1)
   - Python: `Python 3.11.9`
@@ -133,8 +133,8 @@ Trong [`lab/tests/student/test_agents.py`](../../lab/tests/student/test_agents.p
 
 - **Log bằng chứng chạy thật:**
   - Core autograder (`27 passed`): [`lab/results/pytest-core.txt`](../../lab/results/pytest-core.txt)
-  - Student tests (`6 passed`): [`lab/results/pytest-student.txt`](../../lab/results/pytest-student.txt)
-  - Toàn bộ suite (`53 passed`, bao gồm smoke + frozen + autograder + student).
+  - Student & Bonus tests (`10 passed`: 6 test ở `test_agents.py` + 4 test ở `test_bonus.py`): [`lab/results/pytest-student.txt`](../../lab/results/pytest-student.txt)
+  - Toàn bộ suite offline (`57 passed`, bao gồm 20 smoke/frozen + 27 autograder + 10 student/bonus).
 - **Lỗi thực tế phát hiện được và cách khắc phục:**
   Khi viết và chạy hai test ngoài dataset `test_cross_session_recall` và `test_out_of_dataset_corrections_noise_and_shared_thread_names` với các câu ghép tiếng Việt tự nhiên như *"Hiện tôi đang sống ở Quy Nhơn và làm data scientist"* và *"Anh sống ở Vũng Tàu và làm frontend developer"*, test báo lỗi thiếu nghề nghiệp (`AssertionError: assert 'frontend developer' in 'tên: bùi hải nam; nơi ở hiện tại: vũng tàu.'`) dù trước đó toàn bộ 27 test autograder đều đã pass. Nguyên nhân là biểu thức chính quy `_extract_profession_from_clause` ban đầu yêu cầu phải có đại từ chủ ngữ (`mình|tôi|em|anh|chị`) đứng ngay trước động từ `làm`, bỏ sót hiện tượng tỉnh lược chủ ngữ sau liên từ `và` trong câu ghép tiếng Việt (trong dataset mẫu, nghề nghiệp ở `conv-06` được cập nhật qua cụm *"chuyển sang MLOps engineer"* nên không bộc lộ lỗi này). Tôi đã bổ sung nhánh liên từ `và` vào mẫu nhận diện vị ngữ nghề nghiệp trong `lab/src/memory_store.py`, chạy lại toàn bộ 6 student tests và 27 autograder tests đều pass 100%.
 
@@ -142,8 +142,68 @@ Trong [`lab/tests/student/test_agents.py`](../../lab/tests/student/test_agents.p
 
 ## Bonus và tự đánh giá
 
-- **Phần Bonus (B1–B3):** Không thực hiện (tập trung hoàn thiện trọn vẹn và kiểm chứng chặt chẽ toàn bộ 100 điểm phần bắt buộc offline).
-- **Tự đánh giá theo Rubric (`docs/RUBRIC.md`):**
+Tôi đã triển khai đầy đủ cả ba phần mở rộng **B1, B2, B3** trong các module được phép sửa mà vẫn giữ 100% tính tương thích offline (người chấm không cần cài SDK live hay có API key vẫn chạy pass toàn bộ `57/57` test).
+
+### 1. B1 — Confidence Threshold có tác dụng (+3 điểm)
+- **Thiết kế (`score_clause_confidence` & `extract_profile_updates_with_confidence` trong `lab/src/memory_store.py`):**
+  Mỗi fact ứng viên được gán điểm độ tin cậy $c \in [0.0, 1.0]$ dựa trên dấu hiệu ngôn ngữ học:
+  - *Tin cậy thấp (`0.45`)*: chứa từ khóa dè dặt/phân vân (`có lẽ`, `hình như`, `chưa chắc`, `không chắc`, `đang phân vân`, `tạm thời nghĩ`, `đoán là`).
+  - *Dự định chưa xác nhận (`0.55`)*: `đang cân nhắc chuyển`, `dự định sắp tới`, `có ý định`.
+  - *Khẳng định thông thường (`0.85`)*: câu trần thuật ngôi thứ nhất rõ ràng.
+  - *Khẳng định chắc chắn / đính chính tường minh (`0.95`)*: chứa `đính chính`, `hiện tại`, `chắc chắn`, `yêu thích là`, `tên là`, `chuyển sang`.
+  Trong `AdvancedAgent._ingest_and_prepare_turn()`, chỉ những fact đạt `conf >= config.confidence_threshold` (mặc định `0.70`, cấu hình được qua `PROFILE_CONFIDENCE_THRESHOLD`) mới được phép ghi vào `User.md`.
+- **Đối chứng trước / sau (`python lab/src/benchmark.py --bonus`, log tại [`lab/results/bonus-b1-b2.txt`](../../lab/results/bonus-b1-b2.txt), kiểm thử tự động tại `test_b1_confidence_threshold_before_and_after`):**
+
+| Configuration                        |   Confidence threshold |   Cross-session recall |   Response quality |   False tentative overwrites |   Memory growth (bytes) |
+|--------------------------------------|------------------------|------------------------|--------------------|------------------------------|-------------------------|
+| Threshold 0.30 (Permissive / Before) |                   0.30 |                   0.75 |               4.25 |                            1 |                     214 |
+| Threshold 0.70 (Balanced / Default)  |                   0.70 |                   1.00 |               5.00 |                            0 |                     209 |
+| Threshold 0.90 (Strict)              |                   0.90 |                   0.75 |               4.25 |                            0 |                     159 |
+
+  *Giải thích:* Khi ngưỡng quá thấp (`0.30`), câu phân vân *"Có lẽ sắp tới mình chuyển sang sống ở Đà Lạt, mình chưa chắc lắm"* (`0.45`) ghi đè nhầm nơi ở thật (`Huế`), kéo recall tụt xuống `0.75`. Ngưỡng cân bằng `0.70` chặn hoàn toàn phát ngôn phân vân mà vẫn giữ câu khẳng định thường (`0.85`), đạt `1.00` recall. Ngược lại, đặt ngưỡng quá gắt (`0.90`) làm rơi mất các câu chia sẻ tự nhiên như *"Mình nuôi một bé mèo Anh lông ngắn"* (`0.85 < 0.90`).
+
+### 2. B2 — Memory Decay có kiểm soát (+3 điểm)
+- **Thiết kế (`retention_score`, `UserProfileStore.apply_decay` & `record_access` trong `lab/src/memory_store.py`):**
+  Metadata thời gian logic (`updated_turn`) và tần suất củng cố (`reinforcements` $r$ khi người dùng nhắc lại cùng fact, `accesses` $a$ khi fact được truy xuất ở câu hỏi recall) được lưu tách biệt ở `profile_meta.json`. Điểm duy trì ký ức tại lượt thứ $t$ tuân theo hàm bán rã có trọng số tần suất:
+
+  $$
+  R(t) = c \cdot 2^{-\frac{\max(0,\; t - t_0)}{\tau \cdot (1 + \alpha (r + 0.5 a))}}
+  $$
+
+  Trong đó $\tau$ là chu kỳ bán rã cơ sở (`decay_ttl_turns`, bật được qua tham số hoặc biến môi trường `MEMORY_DECAY_TTL_TURNS`) và $\alpha = 0.6$. Khi $R(t) < 0.35$, các mục cũ không được củng cố bị cắt tỉa khỏi `User.md` (hỗ trợ cắt tỉa tới từng phần tử con của `interests` và `response_style`, đồng thời bảo vệ danh tính cốt lõi `name`).
+- **Đối chứng trên 101 lượt Standard Suite (`python lab/src/benchmark.py --bonus`, log tại [`lab/results/bonus-b1-b2.txt`](../../lab/results/bonus-b1-b2.txt), unit test `test_b2_controlled_decay_preserves_reinforced_and_prunes_stale` & `test_b2_aggressive_decay_risk_forgets_still_valid_fact`):**
+
+| Decay Policy                      | Half-life (turns) |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Prompt tokens processed |
+|-----------------------------------|-------------------|------------------------|--------------------|-------------------------|---------------------------|
+| No Decay (TTL = None)             |               Inf |                   1.00 |               5.00 |                     673 |                     26709 |
+| Controlled Decay (TTL = 35 turns) |                35 |                   0.96 |               4.93 |                     508 |                     25602 |
+| Aggressive Decay (TTL = 8 turns)  |                 8 |                   0.75 |               4.15 |                      43 |                     18260 |
+
+  *Tác động lên recall và nguy cơ quên fact còn đúng:* Với chu kỳ bán rã có kiểm soát ($\tau = 35$ lượt), các chi tiết chỉ xuất hiện thoáng qua một lần từ đầu chuỗi (như `async Python` ở `conv-01`) tự động được dọn khỏi `User.md`, giúp giảm **24.5% dung lượng hồ sơ** (`673` $\rightarrow$ `508 bytes`) và tiết kiệm hơn `1,100` prompt tokens trong khi các fact được nhắc lại nhiều lần (`Huế`, `MLOps engineer`, `cà phê sữa đá`) có chu kỳ bán rã hiệu dụng kéo dài nên vẫn sống sót (`Recall = 0.96`). Tuy nhiên, nếu đặt bán rã quá ngắn ($\tau = 8$ lượt), ngay cả những sự thật **vẫn còn hiệu lực nhưng người dùng ít nhắc lại liên tục** (như món ăn yêu thích `mì Quảng` hay thú cưng `corgi` không được nhắc ở `conv-09`) cũng bị xóa nhầm trước khi tới câu hỏi tổng hợp `conv-10`, làm recall sụt mạnh xuống `0.75`.
+
+### 3. B3 — Live LLM Mode (+4 điểm)
+- **Thiết kế (`agent_baseline.py` & `agent_advanced.py`):**
+  - Sử dụng `build_chat_model(self.config.model)` cùng `message_text`, `turn_messages`, `input_tokens_from_usage` từ `model_provider.py`. Mọi import `langchain` / `langgraph` đều thực hiện **lazy** bên trong nhánh live để môi trường core offline không cần cài SDK hay API key.
+  - `BaselineAgent` dùng `create_agent` + `InMemorySaver` giới hạn trong phạm vi `thread_id`. `AdvancedAgent` kết hợp middleware trích xuất + compact lịch sử dài với dynamic system prompt tiêm `User.md` + `summary` và gắn 3 `@tool` thao tác trực tiếp trên hồ sơ (`read_user_profile`, `upsert_user_profile_fact`, `edit_user_profile_text`), kèm cơ chế retry backoff khi gặp mã `429`.
+  - Cách tái hiện an toàn: Cài đặt thư viện live trong môi trường ảo tách biệt ngoài repo, đặt `GEMINI_API_KEY` qua biến môi trường hệ thống (không lưu `.env` vào Git) và chạy `python lab/src/benchmark.py --live-compare` với `LLM_PROVIDER=gemini`, `LLM_MODEL=gemini-3.5-flash-lite` trên tập hội thoại giả lập `conv-01` + `conv-03` (20 lượt, có đính chính nơi ở `Đà Nẵng` $\rightarrow$ `Huế`).
+- **Kết quả đối chứng Offline vs Live (log đã lọc sạch secret tại [`lab/results/bonus-live.txt`](../../lab/results/bonus-live.txt), kiểm thử mock offline tại `test_b3_live_mode_provider_wiring_and_token_accounting_offline_mock`):**
+
+| Agent (Mode)       |   Agent tokens (est) |   Prompt tokens (est) | Provider input tokens (API) |   Cross-session recall |   Response quality |   Memory growth (bytes) | Wall time |
+|--------------------|----------------------|-----------------------|-----------------------------|------------------------|--------------------|-------------------------|-----------|
+| Baseline (Offline) |                  481 |                  2263 | N/A (offline)               |                   0.00 |               1.00 |                       0 |     0.04s |
+| Advanced (Offline) |                  459 |                  3989 | N/A (offline)               |                   1.00 |               5.00 |                     457 |     0.09s |
+| Baseline (Live)    |                 1815 |                  6135 | 7962                        |                   0.00 |               0.85 |                       0 |    48.00s |
+| Advanced (Live)    |                 3546 |                 11108 | 28153                       |                   1.00 |               5.00 |                     777 |    85.98s |
+
+  *So sánh Offline/Live, chi phí và rủi ro thực tế:*
+  1. **Chất lượng câu trả lời tự nhiên:** `Advanced (Live)` đạt `1.00` recall giống bản offline nhưng diễn đạt tự nhiên hơn hẳn (*"Chào DũngCT, bạn hiện đang ở Huế và làm backend engineer cho startup AI"*), trong khi `Baseline (Live)` vẫn đạt `0.00` ở phiên mới vì không có `User.md`.
+  2. **Chênh lệch giữa ước lượng ký tự và hóa đơn API thực tế:** Ở `Advanced (Live)`, hàm ước lượng tính `11,108` prompt tokens nhưng số `input_tokens` thực tế từ API Gemini lên tới **`28,153` tokens (gấp 2.53 lần)**. Nguyên nhân là mỗi lần LLM quyết định gọi tool cập nhật `User.md` sẽ phát sinh **2 vòng gọi API liên tiếp** trong cùng một lượt chat, cộng thêm chi phí token cố định của JSON Schema mô tả 3 hàm `@tool`.
+  3. **Độ trễ, giới hạn tốc độ (Rate Limit) và rủi ro Tool Hallucination:** Thời gian chạy 20 lượt tăng từ `0.09s` (offline) lên `85.98s` (live). Đặc biệt, model `gemini-3.5-flash-lite` áp dụng sampling mặc định cố định (bỏ qua `temperature=0`), tạo ra tính bất định giữa các lần chạy: ở lượt cuối `conv-03` (*"Bạn nhớ giúp mình là thông tin nơi ở đã thay đổi"*), LLM từng tự suy diễn gọi tool `upsert_user_profile_fact` truyền chuỗi mơ hồ `"Chưa cập nhật"` đè mất `"Huế"`. Việc bổ sung bộ lọc từ chối giá trị placeholder trong tool đã chặn đứng rủi ro ghi đè hỏng dữ liệu này.
+
+### 4. Bảng tự đánh giá riêng theo Rubric (`docs/RUBRIC.md`)
+
+- **Điểm bắt buộc: `100 / 100`**
+- **Điểm Bonus: `+10 / 10`**
 
 | Mã | Tiêu chí | Điểm tối đa | Tự đánh giá | Bằng chứng đối chiếu |
 |---|---|---:|---:|---|
@@ -155,10 +215,13 @@ Trong [`lab/tests/student/test_agents.py`](../../lab/tests/student/test_agents.p
 | C6 | CP3 — correction, nhiễu, tách user | 10 | 10 | Ghi đè fact cũ khi correction, lọc câu hỏi/đi họp/câu đùa, tách user cả ở file lẫn `_scoped_thread_id` |
 | C7 | CP4 — định nghĩa chỉ số | 10 | 10 | `recall_points` (NFC + casefold), công thức `heuristic_quality` 0–5 rõ ràng, đủ 6 cột |
 | C8 | CP4 — giao thức benchmark | 10 | 10 | `benchmark.py` hỏi recall trên fresh thread riêng ngay sau từng conversation, `TemporaryDirectory` sạch, lặp lại 100% |
-| C9 | CP5 — test cá nhân | 5 | 5 | 6 test thực chất (4 bắt buộc + 2 mở rộng ngoài dataset) trong `lab/tests/student/test_agents.py` |
-| C10 | CP5 — báo cáo và bằng chứng | 10 | 10 | Báo cáo `2A202603749_TrieuQuocKhanh.md` đủ phân tích và 3 file log thật trong `lab/results/` |
+| C9 | CP5 — test cá nhân | 5 | 5 | 10 test thực chất (6 ở `test_agents.py` + 4 ở `test_bonus.py`), log `pytest-student.txt` |
+| C10 | CP5 — báo cáo và bằng chứng | 10 | 10 | Báo cáo `2A202603749_TrieuQuocKhanh.md` đủ phân tích và các file log thật trong `lab/results/` |
 | **Tổng bắt buộc** | | **100** | **100 / 100** | |
-| **Bonus (B1–B3)** | | **+10** | **0 / 10** | Không thực hiện |
+| B1 | Bonus — Confidence threshold có tác dụng | +3 | +3 | `score_clause_confidence`, test `test_b1_...`, bảng trước/sau `0.30 vs 0.70 vs 0.90` ở `bonus-b1-b2.txt` |
+| B2 | Bonus — Memory decay có kiểm soát | +3 | +3 | `retention_score` + `apply_decay`, test thời gian/tần suất & rủi ro quên fact đúng, bảng ở `bonus-b1-b2.txt` |
+| B3 | Bonus — Live mode | +4 | +4 | Lazy LangChain/Gemini wiring + `User.md` tools, log sạch secret `bonus-live.txt`, phân tích chi phí API & rủi ro |
+| **Tổng Bonus** | | **+10** | **+10 / 10** | |
 
 ---
 
