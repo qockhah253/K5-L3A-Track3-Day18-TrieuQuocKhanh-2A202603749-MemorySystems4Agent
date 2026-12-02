@@ -1,0 +1,13 @@
+## Standard Benchmark (10 conversations, 101 turns, 14 recall questions)
+
+| Agent    |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline |                2704 |                     12239 |                      0 |                  1 |                       0 |             0 |
+| Advanced |                2857 |                     26709 |                      1 |                  5 |                     673 |             0 |
+
+## Long-Context Stress Benchmark (1 conversations, 16 turns, 3 recall questions)
+
+| Agent    |   Agent tokens only |   Prompt tokens processed |   Cross-session recall |   Response quality |   Memory growth (bytes) |   Compactions |
+|----------|---------------------|---------------------------|------------------------|--------------------|-------------------------|---------------|
+| Baseline |                2726 |                     21815 |                      0 |                  1 |                       0 |             0 |
+| Advanced |                2869 |                      9583 |                      1 |                  5 |                     537 |            15 |

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
+import re
+
+from vi_text import find_known_locations, normalize_text, split_sentences
 
 # Schema gợi ý (CHO SẴN): các field mà câu hỏi recall trong `lab/raw-data/` cần tới.
-# Không bắt buộc lưu đúng dạng key-value này (lưu câu khẳng định nguyên văn rồi truy xuất
-# theo từ khoá cũng được); tách fact thành field có cấu trúc là hướng bonus "Entity extraction".
 PROFILE_FIELDS = {
     "name": "Tên",
     "location": "Nơi ở hiện tại",
@@ -17,109 +19,841 @@ PROFILE_FIELDS = {
     "pet": "Thú cưng",
 }
 
+_MERGEABLE_FIELDS = {"response_style", "interests"}
+
+_QUESTION_TAIL_RE = re.compile(
+    r"\b(?:phải không|đúng không|hay không|còn không|là gì|tên gì|nghề gì|"
+    r"ở đâu|con gì|như thế nào|thế nào|là ai|biết [^\n.!?]+ không)\s*[.!?]?$",
+    re.IGNORECASE,
+)
+_QUESTION_HEAD_RE = re.compile(
+    r"^(?:bạn có biết|bạn biết|bạn có thể nhắc|nhắc lại giúp|hãy nhắc lại|"
+    r"tóm tắt ngắn về mình|cho mình hỏi|bạn thử nhớ lại xem)\b",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"\s*(?:,|;|—|\bnhưng\b|\bchứ\b|\bmà\b|\bcòn\b|\bdù\b|\bmặc dù\b|\bvì\b)\s*",
+    re.IGNORECASE,
+)
+
+_NEGATED_OR_RETRACTED_RE = re.compile(
+    r"\b(?:không còn|không sống|không ở|không phải|không làm|không thích|không muốn|"
+    r"chưa chuyển|đừng lấy|đừng nói|đừng nhắc|lúc đầu|trước đây|trước đó|"
+    r"từng ở|từng làm|thông tin cũ|ví dụ cũ|nghề cũ|nơi cũ)\b",
+    re.IGNORECASE,
+)
+
+_JOKE_CLAUSE_RE = re.compile(
+    r"\b(?:câu đùa|đùa thôi|nói đùa|chỉ đùa|đùa với|nói vui|giả sử)\b",
+    re.IGNORECASE,
+)
+_RETROACTIVE_JOKE_RE = re.compile(
+    r"\b(?:đó chỉ là câu đùa|nhưng đó là câu đùa|à đùa thôi|chỉ đùa thôi)\b",
+    re.IGNORECASE,
+)
+_TEMP_VISIT_RE = re.compile(
+    r"\b(?:chỉ là nơi|đi họp|bay ra họp|công tác|du lịch|ghé thăm|ghé qua|"
+    r"họp hai ngày|vài ngày)\b",
+    re.IGNORECASE,
+)
+
+_ROLE_KEYWORDS_RE = re.compile(
+    r"\b(?:engineer|developer|scientist|analyst|manager|designer|researcher|"
+    r"architect|consultant|specialist|tester|devops|mlops|backend|frontend|"
+    r"fullstack|full-stack|intern|lead|kỹ sư|lập trình viên|giáo viên|"
+    r"giảng viên|bác sĩ|kế toán|chuyên viên|nhân viên|kiến trúc sư|"
+    r"luật sư|dược sĩ|nghiên cứu viên|quản lý|biên tập viên)\b",
+    re.IGNORECASE,
+)
+
+_DRINK_KEYWORDS_RE = re.compile(
+    r"\b(?:cà phê[^,.;!?]*|trà[^,.;!?]*|matcha[^,.;!?]*|cacao[^,.;!?]*|"
+    r"nước ép[^,.;!?]*|sinh tố[^,.;!?]*|sữa[^,.;!?]*)\b",
+    re.IGNORECASE,
+)
+
+_NON_RESIDENCE_NOUNS = {
+    "quán", "nhà", "văn phòng", "công ty", "trường", "phòng", "bàn", "đó", "đây", "đâu",
+}
+
+_FIELD_LINE_RE = re.compile(r"^- \*\*([a-z_]+)\*\*\s*(?:\([^)]*\))?:\s*(.+)$")
+
 
 def estimate_tokens(text: str) -> int:
-    """TODO CP1: implement a simple token estimator.
+    """Deterministic offline token estimator (~4 characters per token)."""
 
-    Example idea:
-    - Strip whitespace
-    - Return 0 for empty text
-    - Approximate tokens from character count, e.g. len(text) / 4
-    """
-
-    raise NotImplementedError
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    return max(1, (len(cleaned) + 3) // 4)
 
 
 @dataclass
 class UserProfileStore:
-    """Persistent storage for `User.md`.
-
-    TODO CP1:
-    - Map each user id to one markdown file
-    - Support read / write / edit operations
-    - Optionally expose helpers like `facts()` or `upsert_fact()`
-    """
+    """Persistent storage for per-user `User.md` files."""
 
     root_dir: Path
 
     def path_for(self, user_id: str) -> Path:
-        # TODO CP1: slugify or sanitize the user id before building the file path.
-        raise NotImplementedError
+        if not isinstance(user_id, str):
+            raise ValueError("user_id must be a string.")
+        raw = user_id.strip()
+        if (
+            not raw
+            or raw in {".", ".."}
+            or ".." in raw
+            or any(sep in raw for sep in ("/", "\\", ":", "\x00"))
+        ):
+            raise ValueError(f"Unsafe user_id: {user_id!r}")
+
+        if re.fullmatch(r"[a-z0-9_-]{1,64}", raw):
+            folder = raw
+        else:
+            slug = re.sub(r"[^a-z0-9_-]+", "_", raw.casefold()).strip("_") or "user"
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+            folder = f"{slug[:40]}_{digest}"
+
+        root_resolved = self.root_dir.resolve()
+        candidate = (root_resolved / folder / "User.md").resolve()
+        if not candidate.is_relative_to(root_resolved):
+            raise ValueError(f"Resolved profile path escapes root_dir: {user_id!r}")
+        return self.root_dir / folder / "User.md"
 
     def read_text(self, user_id: str) -> str:
-        # TODO CP1: return file content or an empty default markdown profile.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        if not path.exists():
+            return ""
+        return path.read_text(encoding="utf-8")
 
     def write_text(self, user_id: str, content: str) -> Path:
-        # TODO CP1: write markdown to disk and return the file path.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((content or "").encode("utf-8"))
+        return path
 
     def edit_text(self, user_id: str, search_text: str, replacement: str) -> bool:
-        # TODO CP1: replace one occurrence inside User.md and return whether it changed.
-        raise NotImplementedError
+        if not search_text:
+            return False
+        current = self.read_text(user_id)
+        if not current or search_text not in current:
+            return False
+        updated = current.replace(search_text, replacement, 1)
+        if updated == current:
+            return False
+        self.write_text(user_id, updated)
+        return True
 
     def file_size(self, user_id: str) -> int:
-        # TODO CP1: return the current file size in bytes.
-        raise NotImplementedError
+        path = self.path_for(user_id)
+        if not path.exists():
+            return 0
+        return path.stat().st_size
+
+    def read_facts(self, user_id: str) -> tuple[dict[str, str], list[str]]:
+        """Parse structured facts and preserve any custom markdown lines."""
+
+        raw = self.read_text(user_id)
+        facts: dict[str, str] = {}
+        extra_lines: list[str] = []
+        if not raw:
+            return facts, extra_lines
+
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped == "# User Profile":
+                continue
+            match = _FIELD_LINE_RE.match(stripped)
+            if match:
+                facts[match.group(1)] = normalize_text(match.group(2))
+            else:
+                extra_lines.append(line)
+        if extra_lines and not facts:
+            facts.update(extract_profile_updates("\n".join(extra_lines)))
+        return facts, extra_lines
+
+    def upsert_facts(self, user_id: str, updates: dict[str, str]) -> None:
+        """Apply extracted fact updates onto `User.md`, editing existing fields or writing new ones."""
+
+        if not updates:
+            return
+        facts, extra_lines = self.read_facts(user_id)
+        changed = False
+
+        for key, new_val in updates.items():
+            clean_val = normalize_text(new_val)
+            if not clean_val:
+                continue
+            if key in _MERGEABLE_FIELDS and key in facts:
+                merged = _merge_phrases(facts[key], clean_val)
+                if merged != facts[key]:
+                    old_line = _format_field_line(key, facts[key])
+                    new_line = _format_field_line(key, merged)
+                    if not self.edit_text(user_id, old_line, new_line):
+                        facts[key] = merged
+                        changed = True
+                    else:
+                        facts[key] = merged
+            elif key in facts:
+                if facts[key] != clean_val:
+                    old_line = _format_field_line(key, facts[key])
+                    new_line = _format_field_line(key, clean_val)
+                    if not self.edit_text(user_id, old_line, new_line):
+                        facts[key] = clean_val
+                        changed = True
+                    else:
+                        facts[key] = clean_val
+            else:
+                facts[key] = clean_val
+                changed = True
+
+        if changed or not self.path_for(user_id).exists():
+            lines = ["# User Profile", ""]
+            ordered_keys = list(PROFILE_FIELDS.keys()) + [
+                k for k in facts if k not in PROFILE_FIELDS
+            ]
+            for k in ordered_keys:
+                if k in facts and facts[k]:
+                    lines.append(_format_field_line(k, facts[k]))
+            if extra_lines:
+                lines.append("")
+                lines.extend(extra_lines)
+            self.write_text(user_id, "\n".join(lines) + "\n")
+
+
+def _format_field_line(key: str, value: str) -> str:
+    label = PROFILE_FIELDS.get(key)
+    if label:
+        return f"- **{key}** ({label}): {value}"
+    return f"- **{key}**: {value}"
+
+
+def _merge_phrases(existing: str, incoming: str) -> str:
+    parts: list[str] = []
+    seen: set[str] = set()
+    for chunk in re.split(r"\s*(?:,|;|\bvà\b)\s*", f"{existing}; {incoming}"):
+        cleaned = normalize_text(chunk).strip(" .")
+        if not cleaned:
+            continue
+        norm_key = cleaned.casefold()
+        if norm_key not in seen:
+            seen.add(norm_key)
+            parts.append(cleaned)
+    return ", ".join(parts)
+
+
+def _clean_value(value: str) -> str:
+    cleaned = normalize_text(value).strip(" ,.;:!?\"'")
+    cleaned = re.sub(
+        r"\s+(?:nhé|nha|ạ|nhỉ|luôn|giúp mình|cho mình|nữa|như cũ|không đổi)\s*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned.strip(" ,.;:!?\"'")
+
+
+def _is_question_sentence(sentence: str) -> bool:
+    s = normalize_text(sentence)
+    if not s or s.endswith("?"):
+        return True
+    low = s.casefold()
+    if _QUESTION_HEAD_RE.search(low) or _QUESTION_TAIL_RE.search(low):
+        return True
+    return False
+
+
+def _extract_location_from_clause(clause: str) -> str | None:
+    low = clause.casefold()
+    if _TEMP_VISIT_RE.search(low):
+        return None
+
+    # Pattern "từ <cũ> sang <mới>" (e.g. "nơi ở đã cập nhật từ Huế sang Đà Nẵng")
+    m_trans = re.search(
+        r"(?i:nơi ở|chuyển)[^.!?]*?\b(?i:từ)\s+.+?\s+(?i:sang)\s+(?i:sống\s+ở\s+|ở\s+)?([A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*(?:\s+[A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*){0,3})",
+        clause,
+    )
+    if m_trans:
+        return _clean_value(m_trans.group(1))
+
+    # Explicit "nơi ở hiện tại là <X>"
+    m_explicit = re.search(
+        r"\b(?i:nơi ở(?:\s+hiện tại|\s+mới)?\s+(?:của\s+(?:mình|tôi|em|anh|chị)\s+)?là)\s+([A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*(?:\s+[A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*){0,3})",
+        clause,
+    )
+    if m_explicit:
+        return _clean_value(m_explicit.group(1))
+
+    # Residence / relocation verbs followed by a capitalized place or known location
+    m_verb = re.search(
+        r"(?i:(?:mình|tôi|em|anh|chị|hiện|giờ|nay)\s+(?:hiện\s+|vẫn\s+|đang\s+)*(?:sinh sống\s+ở|sống\s+ở|sống\s+tại|cư trú\s+ở|định cư\s+ở|làm việc\s+ở|ở)|"
+        r"chuyển\s+(?:sang|vào|ra|đến|tới)\s+(?:sống\s+ở\s+|ở\s+)?)\s*"
+        r"([A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*(?:\s+[A-ZÀ-ỸĐ][\wÀ-ỹĐđ.]*){0,3})",
+        clause,
+    )
+    if m_verb:
+        candidate = _clean_value(m_verb.group(1))
+        # Trim trailing temporal/purpose phrases if capitalized words aren't present
+        known = find_known_locations(candidate)
+        if known:
+            return known[0][0]
+        first_word = candidate.split()[0].casefold() if candidate else ""
+        if first_word not in _NON_RESIDENCE_NOUNS:
+            return candidate
+
+    # Fallback: known location directly after residence cue (handles case variations)
+    if re.search(
+        r"\b(?:mình|tôi|em|anh|chị|hiện|giờ|nay|vẫn|đang|sống|nơi ở|chuyển sang)\b.*\b(?:ở|tại|sang|vào|ra)\b",
+        low,
+    ):
+        known = find_known_locations(clause)
+        if known:
+            return known[-1][0]
+
+    return None
+
+
+def _extract_profession_from_clause(clause: str) -> str | None:
+    low = clause.casefold()
+    if re.search(r"\bhay là\s+chuyển sang\b", low):
+        return None
+
+    # 1. "nghề (nghiệp) (hiện tại/của mình) (vẫn) là <role>"
+    m_explicit = re.search(
+        r"\bnghề(?:\s+nghiệp)?(?:\s+hiện tại|\s+mới|\s+của\s+(?:mình|tôi|em|anh|chị))?\s*(?:thì\s+)?(?:vẫn\s+)?là\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_explicit:
+        val = _clean_profession(m_explicit.group(1))
+        if val:
+            return val
+
+    # 2. Shorthand "nghề MLOps engineer" (after colon or start of clause)
+    m_short = re.search(
+        r"(?:^|:\s*)\bnghề\s+([A-Za-zÀ-ỹĐđ][\wÀ-ỹĐđ+/-]*(?:\s+[\wÀ-ỹĐđ+/-]+){0,3})",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_short:
+        candidate = _clean_profession(m_short.group(1))
+        if candidate and _ROLE_KEYWORDS_RE.search(candidate):
+            return candidate
+
+    # 3. "chuyển sang (làm) <role>"
+    m_switch = re.search(
+        r"\b(?:giờ\s+|hiện\s+|nay\s+|đã\s+)?chuyển\s+sang\s+(?:làm\s+)?([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_switch:
+        candidate = m_switch.group(1).strip()
+        if not re.match(r"^(?:sống\s+ở|ở\s+)\b", candidate, re.IGNORECASE) and not find_known_locations(candidate):
+            val = _clean_profession(candidate)
+            if val and _ROLE_KEYWORDS_RE.search(val):
+                return val
+
+    # 4. "(mình/tôi/... hoặc mệnh đề nối 'và') (đang/vẫn) làm <role>"
+    m_work = re.search(
+        r"\b(?:mình|tôi|em|anh|chị|tớ|hiện|và)\s+(?:hiện\s+|vẫn\s+|đang\s+)*(?:làm|là)\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_work:
+        candidate = m_work.group(1).strip()
+        if not re.match(r"^(?:việc|sạch|bài|lab|thêm|đúng|sai)\b", candidate, re.IGNORECASE):
+            val = _clean_profession(candidate)
+            if val and _ROLE_KEYWORDS_RE.search(val):
+                return val
+
+    return None
+
+
+def _clean_profession(raw: str) -> str:
+    val = normalize_text(raw)
+    val = re.split(
+        r"\s+(?:cho\s+|tại\s+|ở\s+|để\s+|với\s+|nhé\b|nữa\b|như cũ\b)",
+        val,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return _clean_value(val)
+
+
+def _extract_name_from_clause(clause: str) -> str | None:
+    patterns = (
+        r"\b(?i:mình|tôi|em|anh|chị|tớ)\s+(?i:tên)\s+(?i:là\s+)?([^\s,.;!?]+(?:\s+[^\s,.;!?]+){0,3}?)(?=\s+(?i:và|nhưng|chứ|hiện|đang|ở|sống|làm|thích|muốn)\b|[,.;!?]|$)",
+        r"\b(?i:tên\s+(?:của\s+)?(?:mình|tôi|em|anh|chị|tớ)\s+là)\s+([^\s,.;!?]+(?:\s+[^\s,.;!?]+){0,3}?)(?=\s+(?i:và|nhưng|chứ|hiện|đang|ở|sống|làm|thích|muốn)\b|[,.;!?]|$)",
+        r"(?:^|:\s*)\b(?i:tên)\s+([A-ZÀ-ỸĐ][\wÀ-ỹĐđ]*(?:\s+[A-ZÀ-ỸĐ0-9][\wÀ-ỹĐđ0-9]*){0,3})(?=[,.;!?]|$)",
+    )
+    for pat in patterns:
+        match = re.search(pat, clause)
+        if match:
+            candidate = _clean_value(match.group(1))
+            if candidate and candidate.casefold() not in {"gì", "ai", "nào", "sao", "mình", "bạn"}:
+                return candidate
+    return None
+
+
+def _extract_style_from_clause(clause: str) -> str | None:
+    patterns = (
+        r"\b(?:muốn\s+bạn\s+trả\s+lời|hãy\s+trả\s+lời|giữ\s+câu\s+trả\s+lời|"
+        r"muốn\s+câu\s+trả\s+lời(?:\s+theo\s+dạng)?\s+(?!còn\b|quá\b)|trả\s+lời\s+theo\s+dạng|"
+        r"(?:vẫn\s+)?muốn\s+style\s+trả\s+lời)\s*(.+)",
+        r"\bstyle\s+trả\s+lời(?:\s+mong\s+muốn|\s+mình\s+thích|\s+cũng\s+vẫn\s+giữ\s+nguyên)?\s*(?::|là)\s*(.+)",
+    )
+    for pat in patterns:
+        match = re.search(pat, clause, re.IGNORECASE)
+        if match:
+            val = normalize_text(match.group(1))
+            val = re.split(
+                r"\s+(?:khi\s+nói\s+về|khi\s+có\s+thể|như\s+mình\s+từng\s+nhắc|hơn\s+là\s+tóm\s+tắt)",
+                val,
+                maxsplit=1,
+                flags=re.IGNORECASE,
+            )[0]
+            cleaned = _clean_value(val)
+            if cleaned and len(cleaned) >= 3:
+                return cleaned
+    return None
+
+
+def _extract_drink_from_clause(clause: str) -> str | None:
+    m_exp = re.search(
+        r"\bđồ uống\s+yêu thích(?:\s+của\s+(?:mình|tôi|em|anh|chị))?\s+là\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_exp:
+        return _clean_value(m_exp.group(1))
+
+    m_verb = re.search(
+        r"\b(?:mình|tôi|em|anh|chị)\s+(?:vẫn\s+|thường\s+|hay\s+)?(?:thích\s+uống|uống)\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_verb:
+        candidate = _clean_value(m_verb.group(1))
+        if _DRINK_KEYWORDS_RE.search(candidate):
+            return candidate
+
+    if re.search(r"\b(?:mình|tôi)\s+(?:vẫn\s+)?thích\b", clause, re.IGNORECASE):
+        m_drink = _DRINK_KEYWORDS_RE.search(clause)
+        if m_drink:
+            return _clean_value(m_drink.group(0))
+
+    return None
+
+
+def _extract_food_from_clause(clause: str) -> str | None:
+    m_exp = re.search(
+        r"\bmón(?:\s+ăn)?\s+(?:yêu thích|ruột)(?:\s+của\s+(?:mình|tôi|em|anh|chị))?\s+là\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_exp:
+        return _clean_value(m_exp.group(1))
+
+    m_eat = re.search(
+        r"\b(?:mình|tôi|em|anh|chị)\s+thích\s+ăn\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_eat:
+        return _clean_value(m_eat.group(1))
+    return None
+
+
+def _extract_pet_from_clause(clause: str) -> str | None:
+    m_pet = re.search(
+        r"\b(?:mình|tôi|em|anh|chị)\s+(?:đang\s+)?nuôi\s+(?:một\s+)?([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_pet:
+        val = re.split(r"\s+vì\s+", m_pet.group(1), maxsplit=1, flags=re.IGNORECASE)[0]
+        return _clean_value(val)
+
+    m_exp = re.search(
+        r"\bthú cưng(?:\s+của\s+(?:mình|tôi|em|anh|chị))?\s+là\s+([^,.;!?]+)",
+        clause,
+        re.IGNORECASE,
+    )
+    if m_exp:
+        return _clean_value(m_exp.group(1))
+    return None
+
+
+def _extract_interests_from_clause(clause: str) -> str | None:
+    patterns = (
+        r"\b(?:mình|tôi|em|anh|chị)\s+(?:đang\s+)?quan tâm(?:\s+nhiều)?\s+(?:đến|tới|về)\s+(.+)",
+        r"\b(?:mình|tôi|em|anh|chị)\s+đang\s+(?:học\s+thêm\s+về|ôn\s+lại)\s+(.+)",
+        r"(?<!cách\s)(?<!điều\s)\b(?:dài hạn:\s*)?(?:mình|tôi|em|anh|chị)\s+(?:vẫn\s+)?thích\s+(?!hơn\b|so\s+sánh\b|kiểu\b|cách\b|các\s+câu\b)(.+)",
+    )
+    for pat in patterns:
+        match = re.search(pat, clause, re.IGNORECASE)
+        if not match:
+            continue
+        raw = normalize_text(match.group(1))
+        if re.match(
+            r"^(?:cách\s+|kiểu\s+|tin\s+này|markdown\b|chạy\s+bộ|nghe\s+lo-fi)",
+            raw,
+            re.IGNORECASE,
+        ):
+            continue
+        items: list[str] = []
+        for token in re.split(r"\s*(?:,|\bvà\b)\s*", raw):
+            cleaned = _clean_value(token)
+            if not cleaned:
+                continue
+            if _DRINK_KEYWORDS_RE.fullmatch(cleaned):
+                continue
+            if re.search(r"\b(?:đồ uống|món ăn)\b", cleaned, re.IGNORECASE):
+                continue
+            if re.match(r"^(?:cách\s+giải\s+thích|cách\s+trình\s+bày|uống\s+|ăn\s+)", cleaned, re.IGNORECASE):
+                continue
+            items.append(cleaned)
+        if items:
+            return ", ".join(items)
+    return None
 
 
 def extract_profile_updates(message: str) -> dict[str, str]:
-    """TODO CP1: convert raw user text into stable profile facts.
+    """Convert raw user text into stable profile facts, handling corrections and ignoring noise."""
 
-    Field cần nhớ: xem `PROFILE_FIELDS` ở đầu file.
+    updates: dict[str, str] = {}
+    if not message or not message.strip():
+        return updates
 
-    Không cần viết regex cho mọi cách nói. Hai hướng đều hợp lệ:
-    - đơn giản: giữ các câu khẳng định ổn định (bỏ câu hỏi) làm "ghi chú", recall bằng từ khoá
-    - có cấu trúc (bonus): tách thành field theo `PROFILE_FIELDS`
+    for sentence in split_sentences(message):
+        if _is_question_sentence(sentence):
+            continue
 
-    Có thể dùng helper cho sẵn trong `vi_text.py`: `normalize_text()`, `split_sentences()`,
-    `find_known_locations()`.
+        sent_low = sentence.casefold()
+        # Skip conditional warnings about old examples / negative instructions
+        if sent_low.startswith("nếu ") and re.search(r"\b(?:đừng|không phải|ví dụ cũ|thông tin cũ|nghề cũ)\b", sent_low):
+            continue
+        # If the sentence retroactively declares the statement a joke (e.g. "..., nhưng đó chỉ là câu đùa.")
+        if _RETROACTIVE_JOKE_RE.search(sent_low):
+            continue
 
-    Pseudocode:
-    1. Tách câu, bỏ câu hỏi.
-    2. Lấy fact từ câu khẳng định; cẩn thận với đính chính ("không còn...", "giờ chuyển sang...")
-       và nhiễu ("chỉ là câu đùa", "chỉ là nơi đi họp").
-    3. Return only the facts that are confidently present in the message.
-    """
+        clauses = [normalize_text(c) for c in _CLAUSE_SPLIT_RE.split(sentence) if c.strip()]
+        pending_style_items: list[str] = []
+        pending_interest_items: list[str] = []
 
-    raise NotImplementedError
+        # Style and interest lists often contain commas inside a positive sentence;
+        # extract them on the non-negated portion of the sentence first.
+        if not _NEGATED_OR_RETRACTED_RE.search(sent_low) and not _JOKE_CLAUSE_RE.search(sent_low):
+            style_val = _extract_style_from_clause(sentence)
+            if style_val:
+                pending_style_items.append(style_val)
+            interest_val = _extract_interests_from_clause(sentence)
+            if interest_val:
+                pending_interest_items.append(interest_val)
+
+        for clause in clauses:
+            c_low = clause.casefold()
+            if _JOKE_CLAUSE_RE.search(c_low) or _NEGATED_OR_RETRACTED_RE.search(c_low):
+                continue
+
+            name_val = _extract_name_from_clause(clause)
+            if name_val:
+                updates["name"] = name_val
+
+            loc_val = _extract_location_from_clause(clause)
+            if loc_val:
+                updates["location"] = loc_val
+
+            prof_val = _extract_profession_from_clause(clause)
+            if prof_val:
+                updates["profession"] = prof_val
+
+            drink_val = _extract_drink_from_clause(clause)
+            if drink_val:
+                updates["favorite_drink"] = drink_val
+
+            food_val = _extract_food_from_clause(clause)
+            if food_val:
+                updates["favorite_food"] = food_val
+
+            pet_val = _extract_pet_from_clause(clause)
+            if pet_val:
+                updates["pet"] = pet_val
+
+            if not pending_style_items:
+                style_c = _extract_style_from_clause(clause)
+                if style_c:
+                    pending_style_items.append(style_c)
+
+            if not pending_interest_items:
+                int_c = _extract_interests_from_clause(clause)
+                if int_c:
+                    pending_interest_items.append(int_c)
+
+        for st_item in pending_style_items:
+            updates["response_style"] = (
+                _merge_phrases(updates["response_style"], st_item)
+                if "response_style" in updates
+                else st_item
+            )
+        for in_item in pending_interest_items:
+            updates["interests"] = (
+                _merge_phrases(updates["interests"], in_item)
+                if "interests" in updates
+                else in_item
+            )
+
+    return updates
+
+
+def accumulate_facts_from_messages(messages: list[dict[str, str]]) -> dict[str, str]:
+    """Derive current session facts sequentially from user messages in a single thread."""
+
+    facts: dict[str, str] = {}
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        updates = extract_profile_updates(str(msg.get("content", "")))
+        for key, val in updates.items():
+            if key in _MERGEABLE_FIELDS and key in facts:
+                facts[key] = _merge_phrases(facts[key], val)
+            else:
+                facts[key] = val
+    return facts
+
+
+def is_recall_query(message: str) -> bool:
+    """Return True if the user message asks a question or requests recalling stored facts."""
+
+    norm_msg = normalize_text(message)
+    if not norm_msg:
+        return False
+    low = norm_msg.casefold()
+    if "?" in norm_msg:
+        return True
+    if re.search(
+        r"\b(?:nhắc lại|tóm tắt ngắn về mình|tóm tắt về mình|mô tả ngắn gọn mình|"
+        r"cho mình hỏi|mình tên gì|làm nghề gì|đang ở đâu|yêu thích của mình là gì|"
+        r"nuôi con gì|kiểu trả lời như thế nào|style trả lời mình thích)\b",
+        low,
+    ):
+        return True
+    return any(_is_question_sentence(s) for s in split_sentences(norm_msg))
+
+
+def build_recall_answer(
+    message: str,
+    facts: dict[str, str],
+    summary: str = "",
+    empty_fallback: str = "Mình chưa có thông tin này trong phiên hội thoại hiện tại.",
+) -> str | None:
+    """If `message` is a recall query, synthesize a concise deterministic answer from `facts`."""
+
+    if not is_recall_query(message):
+        return None
+
+    low = normalize_text(message).casefold()
+    requested: list[str] = []
+
+    field_triggers = (
+        ("name", r"\b(?:tên\b|là ai\b)"),
+        ("location", r"\b(?:ở đâu|nơi ở|đang sống|còn ở\b)"),
+        ("profession", r"\b(?:nghề|làm gì|công việc)"),
+        ("response_style", r"\b(?:style|kiểu trả lời|cách trả lời)"),
+        ("interests", r"\b(?:quan tâm|sở thích|mối quan tâm)"),
+        ("favorite_drink", r"\b(?:đồ uống|thức uống|uống gì)"),
+        ("favorite_food", r"\b(?:món ăn|món yêu thích|ăn gì)"),
+        ("pet", r"\b(?:nuôi con gì|nuôi gì|thú cưng|con gì)"),
+    )
+    for key, pattern in field_triggers:
+        if re.search(pattern, low):
+            requested.append(key)
+
+    for custom_key in facts:
+        if custom_key not in PROFILE_FIELDS and custom_key.replace("_", " ").casefold() in low:
+            requested.append(custom_key)
+
+    # Broad summary request (e.g. "mô tả ngắn gọn mình là ai")
+    if not requested and re.search(r"\b(?:tóm tắt|mô tả|về mình|là ai)\b", low):
+        requested = list(facts.keys())
+
+    # If the user asked a yes/no question about a specific location (e.g. "Mình có sống ở Đà Nẵng không?")
+    if "location" not in requested and find_known_locations(message) and re.search(r"\b(?:sống ở|ở)\b", low):
+        requested.append("location")
+
+    matched_items: list[tuple[str, str]] = []
+    target_keys = requested if requested else list(facts.keys())
+    for key in target_keys:
+        val = facts.get(key)
+        if val:
+            label = PROFILE_FIELDS.get(key, key)
+            matched_items.append((label, val))
+
+    if not matched_items and summary:
+        # Check compact summary facts if any
+        sum_facts, _ = _parse_existing_summary(summary)
+        for key in target_keys:
+            label = PROFILE_FIELDS.get(key, key)
+            if label in sum_facts:
+                matched_items.append((label, sum_facts[label]))
+
+    if not matched_items:
+        return empty_fallback
+
+    style_pref = facts.get("response_style", "").casefold()
+    if "bullet" in style_pref or len(matched_items) >= 3:
+        return "\n".join(f"- {label}: {val}." for label, val in matched_items)
+    return "; ".join(f"{label}: {val}" for label, val in matched_items) + "."
+
+
+_SUMMARY_FACT_PREFIX = "Thông tin chính:"
+_SUMMARY_HIST_PREFIX = "Lược sử:"
+
+
+def _parse_existing_summary(summary_text: str) -> tuple[dict[str, str], list[str]]:
+    facts: dict[str, str] = {}
+    snippets: list[str] = []
+    if not summary_text:
+        return facts, snippets
+
+    for line in summary_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_SUMMARY_FACT_PREFIX):
+            body = stripped[len(_SUMMARY_FACT_PREFIX) :].strip()
+            for item in body.split(";"):
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    k_clean = k.strip()
+                    v_clean = normalize_text(v)
+                    if k_clean and v_clean:
+                        facts[k_clean] = v_clean
+        elif stripped.startswith("- "):
+            snippets.append(stripped[2:].strip())
+        elif stripped and stripped != _SUMMARY_HIST_PREFIX:
+            snippets.append(stripped)
+    return facts, snippets
 
 
 def summarize_messages(messages: list[dict[str, str]], max_items: int = 6) -> str:
-    """TODO CP1: create a compact summary of older messages.
+    """Create a bounded compact summary of older messages while preserving stable facts."""
 
-    This can be heuristic text concatenation first.
-    Later, you can replace it with an LLM-based summary if desired.
-    """
+    if not messages:
+        return ""
 
-    raise NotImplementedError
+    facts: dict[str, str] = {}
+    snippets: list[str] = []
+    seen_snippets: set[str] = set()
+
+    for msg in messages:
+        role = str(msg.get("role", "user"))
+        content = normalize_text(str(msg.get("content", "")))
+        if not content:
+            continue
+
+        if role == "summary":
+            prev_facts, prev_snippets = _parse_existing_summary(str(msg.get("content", "")))
+            facts.update(prev_facts)
+            for s in prev_snippets:
+                key = s.casefold()
+                if key not in seen_snippets:
+                    seen_snippets.add(key)
+                    snippets.append(s)
+            continue
+
+        if role == "user":
+            extracted = extract_profile_updates(content)
+            for k, v in extracted.items():
+                label = PROFILE_FIELDS.get(k, k)
+                if k in _MERGEABLE_FIELDS and label in facts:
+                    facts[label] = _merge_phrases(facts[label], v)
+                else:
+                    facts[label] = v
+
+        # Skip generic short assistant acks to keep summary focused
+        if role == "assistant" and len(content) < 40:
+            continue
+
+        short = content[:96].rstrip() + ("..." if len(content) > 96 else "")
+        entry = f"{role}: {short}"
+        key = entry.casefold()
+        if key not in seen_snippets:
+            seen_snippets.add(key)
+            snippets.append(entry)
+
+    kept_snippets = snippets[-max(1, max_items) :] if snippets else []
+    lines: list[str] = []
+    if facts:
+        fact_str = "; ".join(f"{k}: {v}" for k, v in facts.items())
+        lines.append(f"{_SUMMARY_FACT_PREFIX} {fact_str}")
+    if kept_snippets:
+        lines.append(_SUMMARY_HIST_PREFIX)
+        for item in kept_snippets:
+            lines.append(f"- {item}")
+
+    if not lines:
+        fallback = normalize_text(str(messages[-1].get("content", "")))[:96]
+        return fallback
+    return "\n".join(lines)
 
 
 @dataclass
 class CompactMemoryManager:
-    """TODO CP1: implement compact memory for long threads.
-
-    Goal:
-    - Keep recent messages in full
-    - When the thread grows too large, move older content into a summary
-    - Track how many compactions happened for benchmarking
-    """
+    """Compact memory manager keeping recent messages verbatim and summarizing older history."""
 
     threshold_tokens: int
     keep_messages: int
     state: dict[str, dict[str, object]] = field(default_factory=dict)
 
+    def _ensure_thread(self, thread_id: str) -> dict[str, object]:
+        if thread_id not in self.state:
+            self.state[thread_id] = {
+                "messages": [],
+                "summary": "",
+                "compactions": 0,
+            }
+        return self.state[thread_id]
+
+    @staticmethod
+    def _estimate_state_tokens(summary: str, messages: list[dict[str, str]]) -> int:
+        total = estimate_tokens(summary)
+        for msg in messages:
+            total += estimate_tokens(str(msg.get("content", "")))
+        return total
+
     def append(self, thread_id: str, role: str, content: str) -> None:
-        # TODO CP1:
-        # 1. create thread state if missing
-        # 2. append the new message
-        # 3. trigger compaction if needed
-        raise NotImplementedError
+        thread_state = self._ensure_thread(thread_id)
+        messages: list[dict[str, str]] = thread_state["messages"]  # type: ignore[assignment]
+        summary: str = str(thread_state["summary"])
+
+        messages.append({"role": role, "content": content})
+
+        keep = max(0, int(self.keep_messages))
+        total_tokens = self._estimate_state_tokens(summary, messages)
+
+        if total_tokens > self.threshold_tokens and len(messages) > keep:
+            older = messages[:-keep] if keep > 0 else list(messages)
+            recent = messages[-keep:] if keep > 0 else []
+            if older:
+                to_summarize: list[dict[str, str]] = []
+                if summary.strip():
+                    to_summarize.append({"role": "summary", "content": summary})
+                to_summarize.extend(older)
+                thread_state["summary"] = summarize_messages(to_summarize)
+                thread_state["messages"] = recent
+                thread_state["compactions"] = int(thread_state["compactions"]) + 1
 
     def context(self, thread_id: str) -> dict[str, object]:
-        # TODO CP1: return per-thread state with keys like messages, summary, compactions.
-        raise NotImplementedError
+        if thread_id not in self.state:
+            return {"messages": [], "summary": "", "compactions": 0}
+        thread_state = self.state[thread_id]
+        messages = [dict(m) for m in thread_state["messages"]]  # type: ignore[index]
+        return {
+            "messages": messages,
+            "summary": str(thread_state["summary"]),
+            "compactions": int(thread_state["compactions"]),
+        }
 
     def compaction_count(self, thread_id: str) -> int:
-        # TODO CP1: return number of compactions for this thread.
-        raise NotImplementedError
+        if thread_id not in self.state:
+            return 0
+        return int(self.state[thread_id]["compactions"])
